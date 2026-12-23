@@ -1,4 +1,3 @@
-<!doctype html><html><head><meta charset=utf8><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><style>:root{color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}html{scroll-padding-top:env(safe-area-inset-top,0px)}body{margin:0;padding:0;font:14px -apple-system,BlinkMacSystemFont,sans-serif;background:#fff;color:#000}img{max-width:100%}[hidden]:not([hidden=until-found i]){display:none!important}</style></head><body>
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -40,6 +39,7 @@ button:disabled{opacity:.4;cursor:default}
   </div>
 </div>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
 <script>
 const ui = document.getElementById('ui'), msg = document.getElementById('msg');
 const vrBtn = document.getElementById('vr'), deskBtn = document.getElementById('desk');
@@ -2378,10 +2378,10 @@ async function mpJoin(code) {
   if (mp.busy || mp.on) return; mp.busy = true; kMsg = 'Connecting...'; kDrawKey = ''; drawKiosk();
   let rm = null, err = '';
   try {
-    const R = (window.claude && claude.use) ? await Promise.race([claude.use('room'), new Promise(r => setTimeout(() => r(null), 8000))]) : null;
-    if (!R || !R.join) err = "Multiplayer isn't available here. Open it on claude.ai while signed in.";
+    const R = (window.claude && claude.use) ? await Promise.race([claude.use('room'), new Promise(r => setTimeout(() => r(null), 8000))]) : (window.Peer ? {join: peerJoin} : null);
+    if (!R || !R.join) err = "Multiplayer isn't available here (no network library).";
     else rm = await R.join('nsky-' + code);
-  } catch (e) { err = 'Could not join the room' + (e && e.code ? ' (' + e.code + ')' : ''); }
+  } catch (e) { err = e && e.code === 'limit_reached' ? 'That room is full (2 players max)' : 'Could not join the room' + (e && e.code ? ' (' + e.code + ')' : ''); }
   if (rm) {
     mp.room = rm; mp.code = code; mp.my = {g: 1, ph: 'lobby', rd: 0, rn: 0, ft: 0, sl: -1, sw: -1};
     try { await rm.presence({g: 1, ph: 'lobby', rd: 0, rn: 0, ft: 0, sl: -1, sw: -1}); } catch (e) {}
@@ -2402,6 +2402,53 @@ function mpEnter() {
   curLv = null; nextLv = null; pendingPurge = null; kState = 'idle'; kStage = 0; kAnchor = null; kCode = ''; kMsg = '';
   started = false; finished = false; time = 0; falls = 0;
   mpSend({sl: mp.slot, ph: 'lobby', rd: 0, rn: 0}); mpDrawWall(true); flash('Room ' + mp.code);
+}
+
+// ---- free peer-to-peer rooms for GitHub Pages: WebRTC through PeerJS's public matchmaker (no server of ours) ----
+// The first player to use a code becomes the host of "nsky-<code>"; the second connects to it. Same API shape as the claude.ai rooms.
+function peerJoin(name) {
+  return new Promise((resolve, reject) => {
+    const OPT = window.PEER_OPTS || {}, st = {me: {peer: '', presence: {}}, other: null, conn: null, last: 0, peer: null, iv: 0, dead: false};
+    let settled = false;
+    const room = {
+      peers: () => [{peer: st.me.peer, isMe: true, sameTab: true, presence: st.me.presence}].concat(st.other && Date.now() - st.last < 15000 ? [{peer: st.other.peer, isMe: false, sameTab: false, presence: st.other.presence}] : []),
+      presence: async patch => { for (const k in patch) { if (patch[k] === null) delete st.me.presence[k]; else st.me.presence[k] = patch[k]; } st.me.presence = Object.assign({}, st.me.presence); sendP(); },
+      leave: async () => cleanup()
+    };
+    const done = (ok, v) => { if (settled) return; settled = true; clearTimeout(timer); ok ? resolve(v) : reject(v); };
+    const cleanup = () => { st.dead = true; clearInterval(st.iv); try { st.conn && st.conn.close(); } catch (e) {} try { st.peer && st.peer.destroy(); } catch (e) {} st.conn = null; st.other = null; };
+    const timer = setTimeout(() => { done(false, {code: 'upstream_error'}); cleanup(); }, 15000);
+    const sendP = () => { if (st.conn && st.conn.open) { try { st.conn.send({t: 'p', p: st.me.presence}); } catch (e) {} } };
+    const hook = conn => {
+      st.conn = conn;
+      conn.on('data', m => {
+        if (!m || st.dead) return;
+        if (m.t === 'full') { done(false, {code: 'limit_reached'}); cleanup(); }
+        else if (m.t === 'hello') { done(true, room); sendP(); }
+        else if (m.t === 'p') { st.other = {peer: conn.peer, presence: m.p}; st.last = Date.now(); }
+      });
+      conn.on('close', () => { if (st.conn === conn) { st.conn = null; st.other = null; } });
+      conn.on('error', () => {});
+    };
+    const startGuest = () => {
+      const p = new Peer(undefined, OPT); st.peer = p;
+      p.on('error', e => { if (!settled) { done(false, {code: 'upstream_error'}); cleanup(); } });
+      p.on('open', id => { st.me.peer = id; const c = p.connect(name, {reliable: true}); hook(c); });
+    };
+    const p = new Peer(name, OPT); st.peer = p;
+    p.on('error', e => {
+      if (e && e.type === 'unavailable-id') { try { p.destroy(); } catch (x) {} startGuest(); }
+      else if (!settled) { done(false, {code: 'upstream_error'}); cleanup(); }
+    });
+    p.on('open', id => {
+      st.me.peer = id; done(true, room);
+      p.on('connection', c => {
+        if (st.conn && st.conn.open) { c.on('open', () => { try { c.send({t: 'full'}); } catch (e) {} setTimeout(() => { try { c.close(); } catch (e) {} }, 400); }); return; }
+        hook(c); c.on('open', () => { try { c.send({t: 'hello'}); } catch (e) {} sendP(); });
+      });
+    });
+    st.iv = setInterval(sendP, 1500);
+  });
 }
 function mpTeardown() {
   if (!mp.on && !mp.room) return;
@@ -2524,5 +2571,3 @@ renderer.setAnimationLoop(() => {
 </script>
 </body>
 </html>
-
-</body></html>
